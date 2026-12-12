@@ -1,0 +1,27 @@
+[package]
+name = "licache"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "licache"
+module = "licache"
+archive = "licache"
+sources = ["src/lib.cppm", "src/database.cpp"]
+
+[dependencies]
+rstd-std = { version = "0.1.13", pub = true }
+
+[profile.base]
+exceptions = false
+rtti = false
+
+[[test]]
+name = "licache-tests"
+sources = ["tests/main.cpp", "tests/database.cpp"]
+link-stdlib = false
+
+[dev-dependencies]
+rstd-test = { version = "0.1.13" }
+rstd-nostd = { version = "0.1.13", usage = "link" }
