@@ -1,0 +1,10 @@
+<release version="0.1.0" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Add a persistent disk cache with streaming writes and multiple variants per key.</li>
+      <li>Keep snapshots readable after invalidation and reject stale writes.</li>
+      <li>Track disk usage and evict entries by capacity or idle time.</li>
+      <li>Support cancellation through Stop::from_ref.</li>
+    </ul>
+  </description>
+</release>
