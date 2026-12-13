@@ -30,6 +30,25 @@ void age(const PathBuf& path) {
 }
 } // namespace
 
+struct CacheCancellation {
+    bool canceled {};
+};
+template<>
+struct rstd::Impl<licache::StopSource, CacheCancellation> : rstd::ImplBase<CacheCancellation> {
+    auto is_canceled() const -> bool { return this->self().canceled; }
+};
+
+TEST(Database, BorrowedStopReflectsCancellation) {
+    auto              dir = fs::TempDir::make("licache-stop"_str).unwrap();
+    auto              db  = Database::open(PathBuf::from(dir.path())).unwrap();
+    CacheCancellation source;
+    auto              stop = licache::Stop::from_ref(source);
+    EXPECT_TRUE(db.lookup(key("item"_str), stop).is_ok());
+    source.canceled = true;
+    EXPECT_EQ(db.lookup(key("item"_str), stop).unwrap_err().code, licache::ErrorCode::Canceled);
+    EXPECT_TRUE(db.lookup(key("item"_str)).is_ok());
+}
+
 TEST(Database, ClearFencesLateWritersAndKeepsPinnedBodies) {
     auto dir = fs::TempDir::make("licache-clear"_str).unwrap();
     auto db  = Database::open(PathBuf::from(dir.path())).unwrap();

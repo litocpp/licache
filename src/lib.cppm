@@ -47,10 +47,26 @@ struct Error {
 template<class T>
 using Result = rstd::Result<T, Error>;
 
+struct StopSource {
+    template<class Self, class = void>
+    struct Api {
+        using Trait = StopSource;
+        auto is_canceled() const -> bool { return rstd::trait_call<0>(this); }
+    };
+    template<class T>
+    using Funcs = rstd::TraitFuncs<&T::is_canceled>;
+};
 struct Stop {
-    const void* context {};
-    bool (*check)(const void*) {};
-    auto is_canceled() const -> bool { return check && check(context); }
+    Option<ref<rstd::dyn<StopSource>>> source;
+    template<class T>
+    static auto from_ref(const T& value [[clang::lifetimebound]]) -> Stop {
+        return { Some(rstd::dyn<StopSource>::from_ref(value)) };
+    }
+    auto is_canceled() const -> bool {
+        if (! source) return false;
+        auto borrowed = *source;
+        return borrowed->is_canceled();
+    }
 };
 
 enum class CommitResult
