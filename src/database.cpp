@@ -187,8 +187,25 @@ struct RegularFile {
     u64      modified;
 };
 
+auto same_identity(const fs::Metadata& a, const fs::Metadata& b) -> bool {
+    return a.ino() != u64() && a.ino() == b.ino() && a.dev() == b.dev();
+}
+
 struct CacheDirectory {
-    fs::Dir dir;
+    fs::Dir         dir;
+    Option<PathBuf> root;
+
+    auto check_root() const -> Result<empty> {
+        if (! root) return Err(Error { ErrorCode::Unsupported, "cache directory has no path"_str });
+        auto actual =
+            rstd_try(dir.self_metadata(), disk_error("stat cache directory"_str, rstd::move(_e)));
+        auto named = rstd_try(fs::symlink_metadata(root->as_path()),
+                              disk_error("stat cache path"_str, rstd::move(_e)));
+        if (! named.is_dir() || ! same_identity(actual, named))
+            return Err(
+                Error { ErrorCode::InvalidOptions, "cache path does not match directory"_str });
+        return Ok(empty {});
+    }
 
     auto open(const PathBuf& filename, fs::OpenOptions options) const
         -> rstd::io::Result<fs::File> {
@@ -201,8 +218,11 @@ struct CacheDirectory {
             return Err(disk_error("remove"_str, rstd::move(removed).unwrap_err()));
         return Ok(empty {});
     }
-    auto create(const PathBuf& filename) const -> rstd::io::Result<fs::File> {
-        return open(filename, fs::File::options().write(true).create_new(true).mode(u32(0600)));
+    auto create(const PathBuf& filename, bool readable = false) const
+        -> rstd::io::Result<fs::File> {
+        return open(
+            filename,
+            fs::File::options().read(readable).write(true).create_new(true).mode(u32(0600)));
     }
     auto rename(const PathBuf& source, const PathBuf& target) const -> rstd::io::Result<empty> {
         return dir.rename(source.as_path(), dir, target.as_path());
@@ -253,14 +273,16 @@ struct Entry {
 };
 
 struct Pending {
-    SmallStr                key;
-    Bytes                   variant;
-    u64                     generation;
-    Option<u64>             replacing;
-    fs::File                file;
-    Arc<Atomic<WriteState>> state;
-    u64                     length {};
-    u64                     checksum { disk_format::initial_checksum };
+    SmallStr                       key;
+    Bytes                          variant;
+    u64                            generation;
+    Option<u64>                    replacing;
+    fs::File                       file;
+    Arc<Atomic<WriteState>>        state;
+    u64                            length {};
+    u64                            checksum { disk_format::initial_checksum };
+    bool                           external {};
+    Option<rstd::time::SystemTime> sealed;
 };
 
 struct Retired {
@@ -281,6 +303,7 @@ struct DiskIndex {
     CacheVector<Retired>                 retired;
     u64 total {}, clock {}, latest_invalidation {}, latest_clear {}, latest_shrink {},
         next_id { 1 };
+    bool closed {};
 
     DiskIndex(CacheDirectory       directory,
               Options              options,
@@ -364,14 +387,18 @@ struct DiskIndex {
         if (! item) return Ok(empty {});
         const auto length = item->length;
         item              = None();
-        return remove_counted_file(prefix, id, length);
+        auto removed      = remove_counted_file(prefix, id, length);
+        if (closed && pending.is_empty()) lock = None();
+        return removed;
     }
 
     auto discard_pending(u64 id) -> Result<empty> {
-        auto state = WriteState::Active;
-        (*pending.get(id))
-            ->state->compare_exchange_strong(
-                state, WriteState::Discarded, Ordering::AcqRel, Ordering::Acquire);
+        auto        state = WriteState::Active;
+        const auto& item  = **pending.get(id);
+        item.state->compare_exchange_strong(
+            state, WriteState::Discarded, Ordering::AcqRel, Ordering::Acquire);
+        // An external producer may still be opening or writing this path.
+        if (item.external) return Ok(empty {});
         return drop_pending(id);
     }
 
@@ -464,6 +491,46 @@ struct DiskIndex {
         while (auto item = items.next()) incoming += (*item)->length;
         for (const auto& file : retired) obsolete += file.length;
         return { options.max_bytes, total - incoming - obsolete, incoming, obsolete };
+    }
+
+    auto
+    start_pending(SmallStr key, Bytes variant, u64 generation, Option<u64> replacing, u64 maximum)
+        -> Result<u64> {
+        (void)clean_pending();
+        (void)prune();
+        if (next_id == u64::MAX) return Err(Error { ErrorCode::Capacity });
+        const bool external = maximum != u64();
+        if (external) rstd_try(make_room(maximum, key.as_str()));
+        auto id    = next_id++;
+        auto file  = rstd_try(directory.create(path("part-"_str, id), external),
+                              disk_error("create body"_str, rstd::move(_e)));
+        auto token = Arc<Atomic<WriteState>>::make_in(allocator.clone(), WriteState::Active);
+        pending.insert(id,
+                       Pending { .key        = rstd::move(key),
+                                 .variant    = rstd::move(variant),
+                                 .generation = generation,
+                                 .replacing  = replacing,
+                                 .file       = rstd::move(file),
+                                 .state      = rstd::move(token),
+                                 .length     = maximum,
+                                 .external   = external });
+        total += maximum;
+        return Ok(id);
+    }
+
+    auto inspect_file(u64 id, const Pending& item) const -> Result<fs::Metadata> {
+        rstd_try(directory.check_root());
+        const auto name  = path("part-"_str, id);
+        auto       named = rstd_try(directory.dir.symlink_metadata(name.as_path()),
+                                    disk_error("stat prepared path"_str, rstd::move(_e)));
+        auto       actual =
+            rstd_try(item.file.metadata(), disk_error("stat prepared file"_str, rstd::move(_e)));
+        if (! named.is_file() || ! same_identity(named, actual) || actual.nlink() != u64(1))
+            return Err(Error { ErrorCode::CacheMiss, "prepared file replaced"_str });
+        if (actual.len() > item.length) return Err(Error { ErrorCode::TooLarge });
+        if (item.sealed && (item.length != actual.len() || actual.modified().ok() != item.sealed))
+            return Err(Error { ErrorCode::CacheMiss, "prepared file changed"_str });
+        return Ok(rstd::move(actual));
     }
 
     auto reserve_pending(u64 id, u64 extra) -> Result<bool> {
@@ -620,7 +687,11 @@ struct DiskIndex {
             } else if (auto id = file_number(name, "body-"_str)) {
                 next_id = rstd::cmp::max(next_id, *id + u64(1));
                 bodies.push(u64(*id));
-            } else if (file_number(name, "part-"_str) || file_number(name, "stage-"_str)) {
+            } else if (auto id = file_number(name, "part-"_str)) {
+                // A producer may have outlived its original cache owner.
+                next_id = rstd::cmp::max(next_id, *id + u64(1));
+                rstd_try(directory.erase(PathBuf::from(name)));
+            } else if (file_number(name, "stage-"_str)) {
                 rstd_try(directory.erase(PathBuf::from(name)));
             }
             return Ok(empty {});
@@ -654,20 +725,17 @@ auto read_block(const fs::File& file, u64 offset, usize length, const ArcAllocat
     return Ok(rstd::move(buffer));
 }
 
-auto verify_body(const fs::File&            file,
-                 const disk_format::Record& value,
-                 const Stop&                stop,
-                 const ArcAllocator&        allocator) -> Result<empty> {
+auto body_checksum(const fs::File& file, u64 size, const Stop& stop, const ArcAllocator& allocator)
+    -> Result<u64> {
     auto checksum = disk_format::initial_checksum;
-    for (u64 offset; offset < value.length;) {
+    for (u64 offset; offset < size;) {
         if (stop.is_canceled()) return Err(Error { ErrorCode::Canceled });
-        auto length = rstd::cmp::min(value.length - offset, u64(block_size.to_primitive()));
+        auto length = rstd::cmp::min(size - offset, u64(block_size.to_primitive()));
         auto bytes  = rstd_try(read_block(file, offset, usize(length.to_primitive()), allocator));
         checksum    = disk_format::checksum_bytes(checksum, bytes.as_slice());
         offset += length;
     }
-    if (checksum != value.checksum) return Err(Error { ErrorCode::CacheMiss });
-    return Ok(empty {});
+    return Ok(checksum);
 }
 } // namespace
 
@@ -681,6 +749,51 @@ auto cache_available(const DatabaseState& cache) -> Result<empty> {
 auto cache_available(const DatabaseState& cache, const Stop& stop) -> Result<empty> {
     if (stop.is_canceled()) return Err(Error { ErrorCode::Canceled });
     return cache_available(cache);
+}
+
+auto seal_prepared(const DatabaseState& cache, u64 id, bool collect, const Stop& stop)
+    -> Result<Bytes> {
+    fs::File     file;
+    fs::Metadata initial;
+    {
+        auto index = cache.index.lock().unwrap();
+        rstd_try(cache_available(cache, stop));
+        auto pending = index->pending.get(id);
+        if (! pending) return Err(Error { ErrorCode::Closed });
+        const auto& item = **pending;
+        if (! collect && item.sealed) return Ok(Bytes {});
+        initial = rstd_try(index->inspect_file(id, item));
+        file =
+            rstd_try(item.file.try_clone(), disk_error("open prepared body"_str, rstd::move(_e)));
+    }
+
+    auto modified =
+        rstd_try(initial.modified(), disk_error("stat prepared time"_str, rstd::move(_e)));
+    Bytes bytes;
+    u64   checksum;
+    if (collect) {
+        auto buffer =
+            rstd_try(read_block(file, u64(), usize(initial.len().to_primitive()), cache.allocator));
+        bytes    = Bytes::from_vec(rstd::move(buffer));
+        checksum = disk_format::checksum_bytes(disk_format::initial_checksum, bytes.as_slice());
+    } else {
+        checksum = rstd_try(body_checksum(file, initial.len(), stop, cache.allocator));
+    }
+
+    auto index = cache.index.lock().unwrap();
+    rstd_try(cache_available(cache, stop));
+    auto pending = index->pending.get_mut(id);
+    if (! pending) return Err(Error { ErrorCode::Closed });
+    auto& item    = **pending;
+    auto  current = rstd_try(index->inspect_file(id, item));
+    if (current.len() != initial.len() || current.modified().ok() != Some(modified) ||
+        (item.sealed && item.checksum != checksum))
+        return Err(Error { ErrorCode::CacheMiss, "prepared file changed"_str });
+    index->total -= item.length - current.len();
+    item.length   = current.len();
+    item.checksum = checksum;
+    item.sealed   = Some(modified);
+    return Ok(rstd::move(bytes));
 }
 
 auto write_pending(const DatabaseState&      cache,
@@ -746,6 +859,7 @@ auto commit_pending(const DatabaseState&      cache,
     if (state.load(Ordering::Acquire) == WriteState::Aborted)
         return Err(Error { ErrorCode::Canceled });
     rstd_try(cache_available(cache, stop));
+    if (item.external) rstd_try(index->inspect_file(id, item));
     auto source      = index->path("part-"_str, id);
     auto destination = index->path("body-"_str, id);
     rstd_try(index->directory.rename(source, destination),
@@ -832,6 +946,37 @@ auto Writer::abort() const -> Result<empty> {
     return index->drop_pending(id_);
 }
 
+PreparedFile::PreparedFile(Writer writer, PathBuf path)
+    : writer_(Some(rstd::move(writer))), path_(rstd::move(path)) {
+}
+PreparedFile::PreparedFile(PreparedFile&& other) noexcept
+    : writer_(other.writer_.take()), path_(rstd::move(other.path_)) {
+}
+PreparedFile::~PreparedFile() {
+    (void)abort();
+}
+auto PreparedFile::read_all(Stop stop) const -> Result<Bytes> {
+    if (! writer_) return Err(Error { ErrorCode::Closed });
+    return seal_prepared(*writer_->cache_, writer_->id_, true, stop);
+}
+auto PreparedFile::commit(Bytes metadata, Stop stop) -> Result<CommitResult> {
+    auto writer = writer_.take();
+    if (! writer) return Err(Error { ErrorCode::Closed });
+    if (! writer->discarded()) {
+        auto sealed = seal_prepared(*writer->cache_, writer->id_, false, stop);
+        if (! sealed) {
+            (void)writer->abort();
+            return Err(rstd::move(sealed).unwrap_err());
+        }
+    }
+    return writer->commit(rstd::move(metadata), stop);
+}
+auto PreparedFile::abort() -> Result<empty> {
+    auto writer = writer_.take();
+    if (! writer) return Ok(empty {});
+    return writer->abort();
+}
+
 Database::Database(Arc<DatabaseState> state): state_(rstd::move(state)) {
 }
 Database::Database(Database&&) noexcept                    = default;
@@ -876,9 +1021,21 @@ auto Database::open_in(PathBuf directory, SharedAllocator allocator, Options opt
     -> Result<Database> {
     rstd_try(fs::create_dir_all(directory.as_path()),
              disk_error("create directory"_str, rstd::move(_e)));
-    auto root = rstd_try(fs::Dir::open(directory.as_path()),
-                         disk_error("open directory"_str, rstd::move(_e)));
-    return open_in(rstd::move(root), rstd::move(allocator), options);
+    auto root      = rstd_try(fs::Dir::open(directory.as_path()),
+                              disk_error("open directory"_str, rstd::move(_e)));
+    auto canonical = fs::canonicalize(directory.as_path()).ok();
+    auto state     = rstd_try(open_disk_index(
+        { rstd::move(root), rstd::move(canonical) }, options, rstd::move(allocator)));
+    return Ok(Database(rstd::move(state)));
+}
+auto Database::open_in(fs::Dir directory, PathBuf path, SharedAllocator allocator, Options options)
+    -> Result<Database> {
+    auto           canonical = rstd_try(fs::canonicalize(path.as_path()),
+                                        disk_error("resolve cache directory"_str, rstd::move(_e)));
+    CacheDirectory root { rstd::move(directory), Some(rstd::move(canonical)) };
+    rstd_try(root.check_root());
+    auto state = rstd_try(open_disk_index(rstd::move(root), options, rstd::move(allocator)));
+    return Ok(Database(rstd::move(state)));
 }
 
 auto Database::clone() const -> Database {
@@ -919,8 +1076,8 @@ auto Database::lookup(const SmallStr& key, Stop stop) const -> Result<Lookup> {
             continue;
         }
         if (! item.verified) {
-            auto verified = verify_body(opened->file, item.value, stop, index->allocator);
-            if (verified.is_err()) {
+            auto checksum = body_checksum(opened->file, item.value.length, stop, index->allocator);
+            if (! checksum || *checksum != item.value.checksum) {
                 if (stop.is_canceled()) return Err(Error { ErrorCode::Canceled });
                 rstd_try(index->remove(id));
                 continue;
@@ -955,21 +1112,29 @@ auto Database::begin_write(SmallStr    key,
             Arc<Atomic<WriteState>>::make_in(index->allocator.clone(), WriteState::Discarded);
         return Ok(Writer(state_.clone(), rstd::move(token), u64()));
     }
-    (void)index->clean_pending();
-    (void)index->prune();
-    if (index->next_id == u64::MAX) return Err(Error { ErrorCode::Capacity });
-    auto id    = index->next_id++;
-    auto file  = rstd_try(index->directory.create(index->path("part-"_str, id)),
-                          disk_error("create body"_str, rstd::move(_e)));
-    auto token = Arc<Atomic<WriteState>>::make_in(index->allocator.clone(), WriteState::Active);
-    index->pending.insert(id,
-                          Pending { rstd::move(key),
-                                    rstd::move(variant),
-                                    generation,
-                                    replacing,
-                                    rstd::move(file),
-                                    token.clone() });
-    return Ok(Writer(state_.clone(), rstd::move(token), id));
+    auto id = rstd_try(
+        index->start_pending(rstd::move(key), rstd::move(variant), generation, replacing, u64()));
+    return Ok(Writer(state_.clone(), (*index->pending.get(id))->state.clone(), id));
+}
+
+auto Database::prepare_file(SmallStr    key,
+                            Bytes       variant,
+                            u64         generation,
+                            u64         maximum,
+                            Option<u64> replacing,
+                            Stop        stop) const -> Result<PreparedFile> {
+    auto index = state_->index.lock().unwrap();
+    rstd_try(cache_available(*state_, stop));
+    if (key.is_empty() || maximum == u64()) return Err(Error { ErrorCode::InvalidOptions });
+    if (index->options.max_bytes == usize() || generation < index->latest_clear)
+        return Err(Error { ErrorCode::Canceled });
+    rstd_try(index->directory.check_root());
+    auto id = rstd_try(
+        index->start_pending(rstd::move(key), rstd::move(variant), generation, replacing, maximum));
+    auto name = index->path("part-"_str, id);
+    auto path = index->directory.root->join(name.as_path());
+    return Ok(PreparedFile(Writer(state_.clone(), (*index->pending.get(id))->state.clone(), id),
+                           rstd::move(path)));
 }
 
 auto Database::put(SmallStr key, u64 generation, Bytes body, Bytes metadata) const
@@ -1058,9 +1223,10 @@ auto Database::close() const -> Result<empty> {
     Vec<u64> abandoned;
     auto     items = index->pending.keys();
     while (auto id = items.next()) abandoned.push(u64(**id));
-    for (auto id : abandoned) (void)index->drop_pending(id);
+    for (auto id : abandoned) (void)index->discard_pending(id);
     (void)index->clean_retired();
-    index->lock = None();
+    index->closed = true;
+    if (index->pending.is_empty()) index->lock = None();
     return Ok(empty {});
 }
 } // namespace licache

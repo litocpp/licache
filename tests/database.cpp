@@ -212,3 +212,180 @@ TEST(Database, ShrinkEvictsInUseOrderAndSkipsLiveReaders) {
     for (auto name : { "b"_str, "c"_str, "d"_str })
         EXPECT_TRUE(db.lookup(key(name)).unwrap().candidates.is_empty());
 }
+
+TEST(Database, PreparedFilePublishesValidatedBytesAndRecovers) {
+    auto dir     = fs::TempDir::make("licache-file"_str).unwrap();
+    auto root    = PathBuf::from(dir.path());
+    auto handle  = fs::Dir::open(root.as_path()).unwrap();
+    auto db      = Database::open_in(rstd::move(handle), root.clone(), {}, {}).unwrap();
+    auto version = db.lookup(key("item"_str)).unwrap().generation;
+    auto file    = db.prepare_file(key("item"_str), blob("blue"_str), version, u64(256)).unwrap();
+    auto path    = PathBuf::from(file.path());
+    EXPECT_EQ(db.usage().unwrap().pending_bytes, u64(256));
+    fs::write(file.path(), "image"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(db.lookup(key("item"_str)).unwrap().candidates.is_empty());
+    EXPECT_TRUE(file.read_all().unwrap().as_slice() == "image"_str.as_bytes());
+    EXPECT_EQ(db.usage().unwrap().pending_bytes, u64(5));
+    EXPECT_EQ(file.commit(blob("size"_str)).unwrap(), CommitResult::Published);
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_err());
+    EXPECT_EQ(db.usage().unwrap().pending_bytes, u64());
+    EXPECT_TRUE(file.commit().is_err());
+    db.close().unwrap();
+    auto reopened = Database::open(root.clone()).unwrap();
+    auto result   = reopened.lookup(key("item"_str)).unwrap();
+    ASSERT_EQ(result.candidates.len(), usize(1));
+    auto& candidate = result.candidates[usize()];
+    EXPECT_TRUE(candidate.variant.as_slice() == "blue"_str.as_bytes());
+    EXPECT_TRUE(candidate.metadata.as_slice() == "size"_str.as_bytes());
+    EXPECT_TRUE(candidate.read_all().unwrap().as_slice() == "image"_str.as_bytes());
+}
+
+TEST(Database, PreparedFileBoundsReservationsAndReleasesOnFailure) {
+    auto    dir = fs::TempDir::make("licache-reserve"_str).unwrap();
+    auto    db  = Database::open(PathBuf::from(dir.path()), { .max_bytes = usize(128) }).unwrap();
+    auto    version = db.lookup(key("a"_str)).unwrap().generation;
+    PathBuf path;
+    {
+        auto file = db.prepare_file(key("a"_str), {}, version, u64(100)).unwrap();
+        path      = PathBuf::from(file.path());
+        EXPECT_EQ(db.prepare_file(key("b"_str), {}, version, u64(32)).unwrap_err().code,
+                  licache::ErrorCode::Capacity);
+    }
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_err());
+    EXPECT_EQ(db.usage().unwrap().total_bytes(), u64());
+    auto large = db.prepare_file(key("a"_str), {}, version, u64(3)).unwrap();
+    fs::write(large.path(), "long"_str.as_bytes()).unwrap();
+    EXPECT_EQ(large.read_all().unwrap_err().code, licache::ErrorCode::TooLarge);
+    EXPECT_EQ(large.commit().unwrap_err().code, licache::ErrorCode::TooLarge);
+    EXPECT_EQ(db.usage().unwrap().pending_bytes, u64());
+
+    auto canceled = db.prepare_file(key("b"_str), {}, version, u64(128)).unwrap();
+    fs::write(canceled.path(), "x"_str.as_bytes()).unwrap();
+    CacheCancellation source { true };
+    EXPECT_EQ(canceled.commit({}, licache::Stop::from_ref(source)).unwrap_err().code,
+              licache::ErrorCode::Canceled);
+    EXPECT_EQ(db.usage().unwrap().total_bytes(), u64());
+}
+
+TEST(Database, PreparedFileConflictsWithNewerPublications) {
+    auto dir     = fs::TempDir::make("licache-conflict"_str).unwrap();
+    auto db      = Database::open(PathBuf::from(dir.path())).unwrap();
+    auto version = db.lookup(key("k"_str)).unwrap().generation;
+    auto first   = db.prepare_file(key("k"_str), {}, version, u64(64)).unwrap();
+    auto second  = db.prepare_file(key("k"_str), {}, version, u64(64)).unwrap();
+    fs::write(first.path(), "old"_str.as_bytes()).unwrap();
+    fs::write(second.path(), "new"_str.as_bytes()).unwrap();
+    EXPECT_EQ(second.commit().unwrap(), CommitResult::Published);
+    EXPECT_EQ(first.commit().unwrap(), CommitResult::Conflict);
+    auto found = db.lookup(key("k"_str)).unwrap();
+    ASSERT_EQ(found.candidates.len(), usize(1));
+    EXPECT_TRUE(found.candidates[usize()].read_all().unwrap().as_slice() == "new"_str.as_bytes());
+    auto pending = db.prepare_file(key("k"_str), {}, found.generation, u64(64)).unwrap();
+    db.invalidate(key("k"_str)).unwrap();
+    EXPECT_EQ(pending.commit().unwrap(), CommitResult::Conflict);
+    EXPECT_EQ(db.usage().unwrap().pending_bytes, u64());
+}
+
+TEST(Database, ClearAndShrinkFenceExternalWritesWithoutBreakingReaders) {
+    auto dir     = fs::TempDir::make("licache-clear-file"_str).unwrap();
+    auto db      = Database::open(PathBuf::from(dir.path())).unwrap();
+    auto version = db.lookup(key("a"_str)).unwrap().generation;
+    auto file    = db.prepare_file(key("a"_str), {}, version, u64(256)).unwrap();
+    db.clear().unwrap();
+    EXPECT_TRUE(fs::metadata(file.path()).is_ok());
+    fs::write(file.path(), "image"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(file.read_all().unwrap().as_slice() == "image"_str.as_bytes());
+    EXPECT_EQ(file.commit().unwrap(), CommitResult::Conflict);
+    EXPECT_TRUE(db.prepare_file(key("a"_str), {}, version, u64(128)).is_err());
+
+    auto fresh  = db.lookup(key("a"_str)).unwrap().generation;
+    auto shrink = db.prepare_file(key("a"_str), {}, fresh, u64(256)).unwrap();
+    db.set_maximum(usize(128)).unwrap();
+    EXPECT_TRUE(fs::metadata(shrink.path()).is_ok());
+    EXPECT_EQ(shrink.commit().unwrap(), CommitResult::Conflict);
+    EXPECT_EQ(db.usage().unwrap().total_bytes(), u64());
+    db.set_maximum(usize()).unwrap();
+    auto disabled = db.lookup(key("a"_str)).unwrap().generation;
+    EXPECT_TRUE(db.prepare_file(key("a"_str), {}, disabled, u64(64)).is_err());
+}
+
+TEST(Database, PreparedFileRejectsSwapsAndChangesAfterReading) {
+    auto dir     = fs::TempDir::make("licache-swap"_str).unwrap();
+    auto root    = PathBuf::from(dir.path());
+    auto db      = Database::open(root.clone()).unwrap();
+    auto version = db.lookup(key("a"_str)).unwrap().generation;
+    auto file    = db.prepare_file(key("a"_str), {}, version, u64(32)).unwrap();
+    fs::write(file.path(), "old"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(file.read_all().is_ok());
+    fs::rename(file.path(), root.join("original"_str).as_path()).unwrap();
+    fs::write(file.path(), "new"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(file.commit().is_err());
+    auto changed = db.prepare_file(key("a"_str), {}, version, u64(32)).unwrap();
+    fs::write(changed.path(), "old"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(changed.read_all().is_ok());
+    fs::write(changed.path(), "new"_str.as_bytes()).unwrap();
+    age(PathBuf::from(changed.path()));
+    EXPECT_TRUE(changed.commit().is_err());
+    EXPECT_TRUE(db.lookup(key("a"_str)).unwrap().candidates.is_empty());
+    EXPECT_EQ(db.usage().unwrap().total_bytes(), u64());
+}
+
+TEST(Database, PreparedFileNeedsTheOriginalDirectory) {
+    auto temp  = fs::TempDir::make("licache-file-root"_str).unwrap();
+    auto base  = PathBuf::from(temp.path());
+    auto root  = base.join("cache"_str);
+    auto moved = base.join("other"_str);
+    fs::create_dir(root.as_path()).unwrap();
+    auto handle  = fs::Dir::open(root.as_path()).unwrap();
+    auto db      = Database::open(handle.try_clone().unwrap()).unwrap();
+    auto version = db.lookup(key("k"_str)).unwrap().generation;
+    EXPECT_EQ(db.prepare_file(key("k"_str), {}, version, u64(4)).unwrap_err().code,
+              licache::ErrorCode::Unsupported);
+    db.close().unwrap();
+    EXPECT_TRUE(Database::open_in(handle.try_clone().unwrap(), base.clone(), {}, {}).is_err());
+    auto active = Database::open_in(rstd::move(handle), root.clone(), {}, {}).unwrap();
+    auto file   = active.prepare_file(key("k"_str), {}, version, u64(4)).unwrap();
+    fs::write(file.path(), "x"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(file.read_all().is_ok());
+    fs::rename(root.as_path(), moved.as_path()).unwrap();
+    fs::create_dir(root.as_path()).unwrap();
+    auto replacement = PathBuf::from(file.path());
+    fs::write(replacement.as_path(), "y"_str.as_bytes()).unwrap();
+    EXPECT_TRUE(file.commit().is_err());
+    EXPECT_TRUE(active.prepare_file(key("k"_str), {}, version, u64(4)).is_err());
+    EXPECT_TRUE(fs::read(replacement.as_path()).unwrap().as_slice() == "y"_str.as_bytes());
+}
+
+TEST(Database, PreparedFileKeepsTheDirectoryLockedAcrossClose) {
+    auto dir     = fs::TempDir::make("licache-close-file"_str).unwrap();
+    auto root    = PathBuf::from(dir.path());
+    auto db      = Database::open(root.clone()).unwrap();
+    auto version = db.lookup(key("k"_str)).unwrap().generation;
+    auto file    = db.prepare_file(key("k"_str), {}, version, u64(8)).unwrap();
+    auto path    = PathBuf::from(file.path());
+    db.close().unwrap();
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_ok());
+    EXPECT_EQ(Database::open(root.clone()).unwrap_err().code, licache::ErrorCode::Busy);
+    EXPECT_EQ(file.commit().unwrap_err().code, licache::ErrorCode::Closed);
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_err());
+    auto reopened = Database::open(root.clone()).unwrap();
+    EXPECT_TRUE(reopened.lookup(key("k"_str)).unwrap().candidates.is_empty());
+}
+
+TEST(Database, PreparedFileSkipsAbandonedNamesAndTransfersOwnership) {
+    auto temp   = fs::TempDir::make("licache-orphan"_str).unwrap();
+    auto root   = PathBuf::from(temp.path());
+    auto orphan = root.join("part-1"_str);
+    fs::write(orphan.as_path(), "uncommitted"_str.as_bytes()).unwrap();
+    auto db      = Database::open(root.clone()).unwrap();
+    auto version = db.lookup(key("a"_str)).unwrap().generation;
+    auto file    = db.prepare_file(key("a"_str), {}, version, u64(32)).unwrap();
+    EXPECT_TRUE(fs::metadata(orphan.as_path()).is_err());
+    auto path  = PathBuf::from(file.path());
+    auto moved = rstd::move(file);
+    file.abort().unwrap();
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_ok());
+    moved.abort().unwrap();
+    EXPECT_TRUE(fs::metadata(path.as_path()).is_err());
+    EXPECT_EQ(db.usage().unwrap().total_bytes(), u64());
+}
