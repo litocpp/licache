@@ -1,3 +1,12 @@
+<release version="0.1.1" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Add Database::prepare_file so external programs can write directly to a temporary cache file.</li>
+      <li>Use PreparedFile to read, commit or abort the write. Reject oversized files, replaced files and stale writes.</li>
+      <li>Update the minimum rstd version to 0.1.22.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-13">
   <description>
     <ul>
